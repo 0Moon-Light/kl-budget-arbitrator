@@ -1,124 +1,173 @@
+"""Toy simulation of dynamic Softmax expert weighting using loss, log-loss variance, and KL consensus."""
+
+from pathlib import Path
 import numpy as np
 import matplotlib.pyplot as plt
 from scipy.stats import norm
 from scipy.special import softmax
 
-# ==========================================
-# 1. Definicja symulowanego środowiska
-# ==========================================
-# Mamy 3 ekspertów i rozkład prawdziwy (True distribution)
-x = np.linspace(-5, 5, 500)
-dx = x[1] - x[0]
 
-# Prawdziwy rozkład celu P_true(x) - mieszanka dwóch rozkładów Gaussa
-p_true = 0.6 * norm.pdf(x, loc=-1.0, scale=0.8) + 0.4 * norm.pdf(x, loc=2.0, scale=0.6)
-p_true /= np.sum(p_true * dx)
-
-# Rozkłady 3 ekspertów:
-p_experts = np.zeros((3, len(x)))
-p_experts[0] = norm.pdf(x, loc=-0.8, scale=0.9)  # Ekspert 0: Dokładny, bliski celu
-p_experts[1] = norm.pdf(x, loc=1.5, scale=1.2)   # Ekspert 1: Przesunięty (bias)
-p_experts[2] = norm.pdf(x, loc=-3.0, scale=0.5)  # Ekspert 2: Outlier / Pewny siebie, błądzący
-
-for i in range(3):
-    p_experts[i] /= np.sum(p_experts[i] * dx)
-
-# Konsensus grupy (średnia arytmetyczna ekspertów)
-p_consensus = np.mean(p_experts, axis=0)
-p_consensus /= np.sum(p_consensus * dx)
-
-# ==========================================
-# 2. Obliczenia wzorów z notatek (KL-Budget Expert Arbitrator)
-# ==========================================
-p_param = 0.3
-L_i = np.zeros(3)  # Średnia strata
-V_i = np.zeros(3)  # Wariancja straty
-A_i = np.zeros(3)  # Zgodność (-D_KL od konsensusu)
-eps = 1e-12
-
-for i in range(3):
-    log_loss_x = -np.log(p_experts[i] + eps)
-    base_loss = np.sum(p_true * (p_experts[i] - p_true)**2 * dx)
-    
-    # 1. Średnia strata L_i(c)
-    L_i[i] = (1 - p_param) * base_loss + p_param * np.sum(p_true * log_loss_x * dx)
-    
-    # 2. Wariancja straty V_i(c)
-    V_i[i] = (1 - p_param) * base_loss + p_param * np.sum(p_true * (log_loss_x - L_i[i])**2 * dx)
-    
-    # 3. Zgodność A_i(c) = -D_KL(p_i || p_consensus)
-    kl_div = np.sum(p_experts[i] * np.log((p_experts[i] + eps) / (p_consensus + eps)) * dx)
-    A_i[i] = -kl_div
-
-# ==========================================
-# 3. Wagi Softmax
-# ==========================================
-def compute_weights(alpha, beta, gamma):
-    logits = -alpha * L_i - beta * V_i + gamma * A_i
+def compute_weights(
+    loss: np.ndarray,
+    variance: np.ndarray,
+    agreement: np.ndarray,
+    alpha: float = 1.0,
+    beta: float = 1.0,
+    gamma: float = 2.0,
+) -> np.ndarray:
+    """Compute normalized Softmax weights for an ensemble of experts."""
+    logits = -alpha * loss - beta * variance + gamma * agreement
     return softmax(logits)
 
-w_loss_only = compute_weights(alpha=2.0, beta=0.0, gamma=0.0)
-w_low_var = compute_weights(alpha=1.0, beta=2.0, gamma=0.0)
-w_kl_budget = compute_weights(alpha=1.0, beta=1.0, gamma=2.0)
 
-# Ostateczne prognozy p(x_t) = sum_i w_i * p_i(x_t)
-p_pred_loss = np.dot(w_loss_only, p_experts)
-p_pred_kl = np.dot(w_kl_budget, p_experts)
+def kl_divergence(p: np.ndarray, q: np.ndarray, dx: float, eps: float = 1e-12) -> float:
+    return float(np.sum(p * np.log((p + eps) / (q + eps)) * dx))
 
-# ==========================================
-# 4. Wizualizacja Wyników
-# ==========================================
-fig, axs = plt.subplots(2, 2, figsize=(14, 10))
-fig.suptitle("KL-Budget Expert Arbitrator - Symulacja i Graficzna Weryfikacja", fontsize=15, fontweight='bold')
 
-# Panel 1: Rozkłady Ekspertów
-axs[0, 0].plot(x, p_true, 'k--', linewidth=2.5, label='Cel P_true(x)')
-axs[0, 0].plot(x, p_experts[0], label='Ekspert 0 (Spójny & Celny)', color='#2ca02c')
-axs[0, 0].plot(x, p_experts[1], label='Ekspert 1 (Bias)', color='#ff7f0e')
-axs[0, 0].plot(x, p_experts[2], label='Ekspert 2 (Skrajny Outlier)', color='#d62728')
-axs[0, 0].plot(x, p_consensus, ':', label='Konsensus Grupy', color='#7f7f7f')
-axs[0, 0].set_title("1. Rozkłady Prawdopodobieństwa Ekspertów")
-axs[0, 0].set_xlabel("x")
-axs[0, 0].set_ylabel("Gęstość p(x)")
-axs[0, 0].legend()
-axs[0, 0].grid(True, alpha=0.3)
+def run_simulation(out_path: Path | None = None) -> dict[str, object]:
+    x = np.linspace(-5, 5, 500)
+    dx = float(x[1] - x[0])
+    eps = 1e-12
 
-# Panel 2: Metryki (L_i, V_i, D_KL)
-x_bar = np.arange(3)
-width = 0.25
-axs[0, 1].bar(x_bar - width, L_i, width, label='Strata L_i', color='#e377c2')
-axs[0, 1].bar(x_bar, V_i, width, label='Wariancja V_i', color='#bcbd22')
-axs[0, 1].bar(x_bar + width, -A_i, width, label='D_KL(p_i || p_consensus)', color='#17becf')
-axs[0, 1].set_xticks(x_bar)
-axs[0, 1].set_xticklabels(['Ekspert 0', 'Ekspert 1', 'Ekspert 2'])
-axs[0, 1].set_title("2. Składowe arbitrażu (L_i, V_i, D_KL)")
-axs[0, 1].legend()
-axs[0, 1].grid(True, alpha=0.3)
+    # True target distribution: bimodal Gaussian mixture.
+    p_true = 0.6 * norm.pdf(x, loc=-1.0, scale=0.8) + 0.4 * norm.pdf(x, loc=2.0, scale=0.6)
+    p_true /= np.sum(p_true * dx)
 
-# Panel 3: Wagi Softmax dla poszczególnych wariantów
-x_bar2 = np.arange(3)
-width2 = 0.25
-axs[1, 0].bar(x_bar2 - width2, w_loss_only, width2, label='Tylko Strata (α=2, β=0, γ=0)', color='#1f77b4')
-axs[1, 0].bar(x_bar2, w_low_var, width2, label='Strata + Wariancja (α=1, β=2, γ=0)', color='#ff7f0e')
-axs[1, 0].bar(x_bar2 + width2, w_kl_budget, width2, label='KL-Budget (α=1, β=1, γ=2)', color='#2ca02c')
-axs[1, 0].set_xticks(x_bar2)
-axs[1, 0].set_xticklabels(['Ekspert 0', 'Ekspert 1', 'Ekspert 2'])
-axs[1, 0].set_title("3. Dynamiczne Wagi Ekspertów W_i")
-axs[1, 0].set_ylabel("Waga Softmax")
-axs[1, 0].legend()
-axs[1, 0].grid(True, alpha=0.3)
+    # Three synthetic experts.
+    p_experts = np.vstack([
+        norm.pdf(x, loc=-0.8, scale=0.9),   # Expert 0: covers left mode
+        norm.pdf(x, loc=1.5, scale=1.2),    # Expert 1: broad right-shifted
+        norm.pdf(x, loc=-3.0, scale=0.5),   # Expert 2: sharp outlier
+    ])
+    p_experts /= np.sum(p_experts * dx, axis=1, keepdims=True)
 
-# Panel 4: Prognozy końcowe
-axs[1, 1].plot(x, p_true, 'k--', linewidth=2.5, label='Cel P_true(x)')
-axs[1, 1].plot(x, p_pred_loss, 'r-.', linewidth=2, label='Prognoza (Tylko Strata)')
-axs[1, 1].plot(x, p_pred_kl, 'g-', linewidth=2, label='Prognoza (KL-Budget Arbitrator)')
-axs[1, 1].set_title("4. Wynikowa Prognoza Komitetu p(x_t)")
-axs[1, 1].set_xlabel("x")
-axs[1, 1].set_ylabel("Gęstość p(x)")
-axs[1, 1].legend()
-axs[1, 1].grid(True, alpha=0.3)
+    p_consensus = np.mean(p_experts, axis=0)
+    p_consensus /= np.sum(p_consensus * dx)
 
-plt.tight_layout()
-out_file = "/home/moonlight/Pulpit/PHANTOMAI/kl_budget_arbitrator.png"
-plt.savefig(out_file, dpi=300)
-print(f"Wykres zapisany: {out_file}")
+    lam = 0.3
+    n_experts = len(p_experts)
+    loss = np.zeros(n_experts)
+    variance = np.zeros(n_experts)
+    agreement = np.zeros(n_experts)
+
+    for i in range(n_experts):
+        nll_x = -np.log(p_experts[i] + eps)
+        nll_mean = float(np.sum(p_true * nll_x * dx))
+        mse = float(np.sum(p_true * (p_experts[i] - p_true) ** 2 * dx))
+
+        loss[i] = (1.0 - lam) * mse + lam * nll_mean
+        variance[i] = float(np.sum(p_true * (nll_x - nll_mean) ** 2 * dx))
+        agreement[i] = -kl_divergence(p_experts[i], p_consensus, dx, eps)
+
+    w_loss = compute_weights(loss, variance, agreement, alpha=2.0, beta=0.0, gamma=0.0)
+    w_risk = compute_weights(loss, variance, agreement, alpha=1.0, beta=0.1, gamma=0.0)
+    w_kl = compute_weights(loss, variance, agreement, alpha=1.0, beta=0.1, gamma=2.0)
+
+    p_loss = w_loss @ p_experts
+    p_kl = w_kl @ p_experts
+
+    results = {
+        "loss": loss,
+        "variance": variance,
+        "kl_to_consensus": -agreement,
+        "w_loss": w_loss,
+        "w_risk": w_risk,
+        "w_kl": w_kl,
+        "kl_true_loss_only": kl_divergence(p_true, p_loss, dx, eps),
+        "kl_true_kl_budget": kl_divergence(p_true, p_kl, dx, eps),
+    }
+
+    if out_path is not None:
+        _plot_results(x, p_true, p_experts, p_consensus, p_loss, p_kl, results, out_path)
+
+    return results
+
+
+def _plot_results(
+    x: np.ndarray,
+    p_true: np.ndarray,
+    p_experts: np.ndarray,
+    p_consensus: np.ndarray,
+    p_loss: np.ndarray,
+    p_kl: np.ndarray,
+    results: dict[str, object],
+    out_path: Path,
+) -> None:
+    plt.style.use("dark_background")
+    plt.rcParams.update({
+        "font.sans-serif": "DejaVu Sans",
+        "font.size": 10,
+        "axes.edgecolor": "#30363d",
+        "axes.linewidth": 1.0,
+    })
+
+    fig, axs = plt.subplots(2, 2, figsize=(12.5, 8.2), facecolor="#0d1117")
+    for ax in axs.flat:
+        ax.set_facecolor("#0d1117")
+        ax.grid(True, linestyle="--", alpha=0.18, color="#8b949e")
+        ax.spines["top"].set_visible(False)
+        ax.spines["right"].set_visible(False)
+
+    # Panel 1: distributions
+    axs[0, 0].plot(x, p_true, "--", color="#f0f6fc", linewidth=2.0, label="Target P_true")
+    axs[0, 0].plot(x, p_experts[0], color="#c9d1d9", linewidth=1.6, label="Expert 0 (left mode)")
+    axs[0, 0].plot(x, p_experts[1], color="#8b949e", linewidth=1.6, label="Expert 1 (broad right)")
+    axs[0, 0].plot(x, p_experts[2], color="#484f58", linewidth=1.6, linestyle="-.", label="Expert 2 (outlier)")
+    axs[0, 0].plot(x, p_consensus, ":", color="#6e7681", linewidth=1.3, label="Consensus mean")
+    axs[0, 0].set_title("1. Expert Distributions", color="#f0f6fc", pad=8)
+    axs[0, 0].set_xlabel("x", color="#c9d1d9")
+    axs[0, 0].set_ylabel("Density", color="#c9d1d9")
+    axs[0, 0].legend(facecolor="#161b22", edgecolor="#30363d", labelcolor="#c9d1d9", fontsize=8.5)
+
+    # Panel 2: metrics (log scale helpful since outlier variance is huge)
+    idx = np.arange(3)
+    w = 0.25
+    axs[0, 1].bar(idx - w, results["loss"], w, label="Loss L_i", color="#f0f6fc")
+    axs[0, 1].bar(idx, results["variance"], w, label="NLL Variance V_i", color="#8b949e")
+    axs[0, 1].bar(idx + w, results["kl_to_consensus"], w, label="KL(p_i || consensus)", color="#484f58")
+    axs[0, 1].set_xticks(idx)
+    axs[0, 1].set_xticklabels(["Expert 0", "Expert 1", "Expert 2"])
+    axs[0, 1].set_title("2. Arbitration Components (lower is better)", color="#f0f6fc", pad=8)
+    axs[0, 1].legend(facecolor="#161b22", edgecolor="#30363d", labelcolor="#c9d1d9", fontsize=8.5)
+
+    # Panel 3: weights
+    axs[1, 0].bar(idx - w, results["w_loss"], w, label="Loss only (a=2, b=0, g=0)", color="#484f58")
+    axs[1, 0].bar(idx, results["w_risk"], w, label="Loss + var (a=1, b=0.1, g=0)", color="#8b949e")
+    axs[1, 0].bar(idx + w, results["w_kl"], w, label="KL-budget (a=1, b=0.1, g=2)", color="#f0f6fc")
+    axs[1, 0].set_xticks(idx)
+    axs[1, 0].set_xticklabels(["Expert 0", "Expert 1", "Expert 2"])
+    axs[1, 0].set_ylim(0, 1.05)
+    axs[1, 0].set_ylabel("Softmax weight", color="#c9d1d9")
+    axs[1, 0].set_title("3. Resulting Expert Weights", color="#f0f6fc", pad=8)
+    axs[1, 0].legend(facecolor="#161b22", edgecolor="#30363d", labelcolor="#c9d1d9", fontsize=8.5)
+
+    # Panel 4: combined prediction
+    axs[1, 1].plot(x, p_true, "--", color="#f0f6fc", linewidth=2.0, label="Target P_true")
+    axs[1, 1].plot(x, p_loss, "-.", color="#8b949e", linewidth=1.8, label="Loss only")
+    axs[1, 1].plot(x, p_kl, "-", color="#c9d1d9", linewidth=2.0, label="KL-budget")
+    axs[1, 1].set_title("4. Combined Predictive Distribution", color="#f0f6fc", pad=8)
+    axs[1, 1].set_xlabel("x", color="#c9d1d9")
+    axs[1, 1].set_ylabel("Density", color="#c9d1d9")
+    axs[1, 1].legend(facecolor="#161b22", edgecolor="#30363d", labelcolor="#c9d1d9", fontsize=8.5)
+
+    plt.tight_layout()
+    plt.savefig(out_path, dpi=220, facecolor=fig.get_facecolor())
+    plt.close(fig)
+
+
+def main() -> None:
+    out_img = Path(__file__).with_name("kl_budget_arbitrator.png")
+    res = run_simulation(out_img)
+    print("loss:", np.round(res["loss"], 4))
+    print("variance:", np.round(res["variance"], 4))
+    print("kl_to_consensus:", np.round(res["kl_to_consensus"], 4))
+    print("w_loss:", np.round(res["w_loss"], 4))
+    print("w_risk:", np.round(res["w_risk"], 4))
+    print("w_kl:", np.round(res["w_kl"], 4))
+    print(f"KL(P_true || loss_only): {res['kl_true_loss_only']:.4f}")
+    print(f"KL(P_true || kl_budget): {res['kl_true_kl_budget']:.4f}")
+    print(f"saved: {out_img.name}")
+
+
+if __name__ == "__main__":
+    main()
